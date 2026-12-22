@@ -424,14 +424,17 @@ jobs:
                ./flutter/android/app/src/main/jniLibs/armeabi-v7a/
           fi
 
-          # 只打包实际存在的 ABI；arm64 那条 job 失败时不阻塞 armv7 的 APK
+          # 只打包实际存在的 ABI；arm64 那条 job 失败时不阻塞 armv7 的 APK。
+          # --target-platform 只接受一个逗号分隔的参数值，空格分隔会被 flutter
+          # 当成目标文件路径（"Target file \"android-arm\" not found."）。
           TARGETS=""
           if [ -f ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so ]; then
-            TARGETS="$TARGETS android-arm64"
+            TARGETS="${TARGETS}android-arm64,"
           fi
           if [ -f ./flutter/android/app/src/main/jniLibs/armeabi-v7a/librustdesk.so ]; then
-            TARGETS="$TARGETS android-arm"
+            TARGETS="${TARGETS}android-arm,"
           fi
+          TARGETS="${TARGETS%,}"
           if [ -z "$TARGETS" ]; then
             echo "ERROR: no native lib found for any ABI"
             exit 1
@@ -440,7 +443,7 @@ jobs:
 
           pushd flutter
           flutter build apk "--${{ env.BUILD_TYPE }}" \
-            --target-platform ${TARGETS# } \
+            --target-platform "$TARGETS" \
             --split-per-abi
           popd
 
