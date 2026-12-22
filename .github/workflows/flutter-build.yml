@@ -9,6 +9,15 @@ on:
       upload-tag:
         type: string
         default: "nightly"
+  # 可选：允许在 Actions 页面手动触发
+  workflow_dispatch:
+    inputs:
+      upload-artifact:
+        type: boolean
+        default: true
+      upload-tag:
+        type: string
+        default: "nightly"
 
 env:
   SCITER_RUST_VERSION: "1.75"
@@ -27,16 +36,16 @@ env:
   ARMV7_VCPKG_COMMIT_ID: "6f29f12e82a8293156836ad81cc9bf5af41fe836"
   VERSION: "1.4.2"
   NDK_VERSION: "r27c"
-  ANDROID_SIGNING_KEY: "${{secrets.ANDROID_SIGNING_KEY}}"
-  MACOS_P12_BASE64: "${{secrets.MACOS_P12_BASE64}}"
-  UPLOAD_ARTIFACT: "${{inputs.upload-artifact }}"
-  SIGN_BASE_URL: "${{secrets.SIGN_BASE_URL}}"
+  ANDROID_SIGNING_KEY: "${{ secrets.ANDROID_SIGNING_KEY }}"
+  MACOS_P12_BASE64: "${{ secrets.MACOS_P12_BASE64 }}"
+  UPLOAD_ARTIFACT: "${{ inputs.upload-artifact }}"
+  SIGN_BASE_URL: "${{ secrets.SIGN_BASE_URL }}"
   APP_NAME: "${{ secrets.APP_NAME }}"
-  RENDEZVOUS_SERVER: "${{secrets.RENDEZVOUS_SERVER}}"
-  RELAY_SERVER: "${{secrets.RELAY_SERVER}}"
-  API_SERVER: "${{secrets.API_SERVER}}"
-  RS_PUB_KEY: "${{secrets.RS_PUB_KEY}}"
-  DEFAULT_PASSWORD: "${{secrets.DEFAULT_PASSWORD}}"
+  RENDEZVOUS_SERVER: "${{ secrets.RENDEZVOUS_SERVER }}"
+  RELAY_SERVER: "${{ secrets.RELAY_SERVER }}"
+  API_SERVER: "${{ secrets.API_SERVER }}"
+  RS_PUB_KEY: "${{ secrets.RS_PUB_KEY }}"
+  DEFAULT_PASSWORD: "${{ secrets.DEFAULT_PASSWORD }}"
 
 jobs:
   generate-bridge:
@@ -69,6 +78,13 @@ jobs:
               vcpkg-triplet: x64-windows-static,
             }
     steps:
+      # ✅ Windows 上改用 pwsh 写 GITHUB_ENV，避免 Git Bash 的路径转义问题
+      - name: Set build date
+        shell: pwsh
+        run: |
+          $date = (Get-Date).ToString("yyyyMMdd")
+          "DATE=$date" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Export GitHub Actions cache environment variables
         uses: actions/github-script@v6
         with:
@@ -111,7 +127,7 @@ jobs:
         run: |
           cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
           cd $(dirname $(dirname $(which flutter)))
-          [[ "3.24.5" == ${{env.FLUTTER_VERSION}} ]] && git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          [[ "3.24.5" == ${{ env.FLUTTER_VERSION }} ]] && git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@v1
@@ -151,7 +167,6 @@ jobs:
           head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
         shell: bash
 
-
       - name: Build rustdesk
         run: |
           python3 .\build.py --portable --hwcodec --flutter --vram --skip-portable-pack
@@ -165,7 +180,7 @@ jobs:
             Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/rustdesk_printer_driver_v4-1.4.zip -OutFile rustdesk_printer_driver_v4-1.4.zip
             Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/printer_driver_adapter.zip -OutFile printer_driver_adapter.zip
             Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/sha256sums -OutFile sha256sums
-            $checksum_driver = (Select-String -Path .\sha256sums -Pattern '^([a-fA-F0-9]{64}) \*rustdesk_printer_driver_v4-1.4\.zip$').Matches.Groups[1].Value
+            $checksum_driver = (Select-String -Path .\sha256sums -Pattern '^([a-fA-F0-9]{64}) \*rustdesk_printer_driver_v4-1\.4\.zip$').Matches.Groups[1].Value
             $downloadsum_driver = Get-FileHash -Path rustdesk_printer_driver_v4-1.4.zip -Algorithm SHA256
             $checksum_adapter = (Select-String -Path .\sha256sums -Pattern '^([a-fA-F0-9]{64}) \*printer_driver_adapter\.zip$').Matches.Groups[1].Value
             $downloadsum_adapter = Get-FileHash -Path printer_driver_adapter.zip -Algorithm SHA256
@@ -210,7 +225,7 @@ jobs:
         if: env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@master
         with:
-          name: rustdesk-unsigned-windows-${{ matrix.job.arch }}
+          name: rustdesk-unsigned-windows-${{ matrix.job.arch }}-${{ env.DATE }}
           path: rustdesk
 
       - name: Sign rustdesk files
@@ -230,7 +245,9 @@ jobs:
           python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
           popd
           mkdir -p ./SignOutput
-          mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.exe
+          # ✅ 统一用 ${{ env.DATE }}，不再依赖 bash 变量展开
+          mv ./target/release/rustdesk-portable-packer.exe \
+             ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-${{ env.DATE }}.exe
 
       - name: Sign rustdesk self-extracted file
         if: env.UPLOAD_ARTIFACT == 'true' && env.SIGN_BASE_URL != ''
@@ -264,6 +281,11 @@ jobs:
               suffix: "",
             }
     steps:
+      # ✅ Linux 上给 GITHUB_ENV 加引号，避免路径被意外展开
+      - name: Set build date
+        shell: bash
+        run: echo "DATE=$(date +%Y%m%d)" >> "$GITHUB_ENV"
+
       - name: Free Disk Space (Ubuntu)
         uses: jlumbroso/free-disk-space@main
         with:
@@ -331,7 +353,7 @@ jobs:
       - name: Patch flutter
         run: |
           cd $(dirname $(dirname $(which flutter)))
-          [[ "3.24.5" == ${{env.ANDROID_FLUTTER_VERSION}} ]] && git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
+          [[ "3.24.5" == ${{ env.ANDROID_FLUTTER_VERSION }} ]] && git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
 
       - uses: nttld/setup-ndk@v1
         id: setup-ndk
@@ -392,7 +414,7 @@ jobs:
       - name: Upload Rustdesk library to Artifacts
         uses: actions/upload-artifact@master
         with:
-          name: librustdesk.so.${{ matrix.job.target }}
+          name: librustdesk.so.${{ matrix.job.target }}-${{ env.DATE }}
           path: ./target/${{ matrix.job.target }}/release/liblibrustdesk.so
 
       - name: Replace app name
@@ -402,6 +424,17 @@ jobs:
           echo "Using custom APP_NAME: ${{ env.APP_NAME }}"
           sed -i "s/<string name=\"app_name\">.*<\/string>/<string name=\"app_name\">${{ env.APP_NAME }}<\/string>/g" ./flutter/android/app/src/main/res/values/strings.xml
           echo "App name set to: ${{ env.APP_NAME }}"
+
+      # 仅打印 SDK / ABI / 签名配置，方便核对是否适配 Android 9 (API 28) 的 MT9652 电视
+      - name: Show Android SDK config (compat check)
+        continue-on-error: true
+        shell: bash
+        run: |
+          F=./flutter/android/app/build.gradle
+          echo "===== $F ====="
+          grep -nE "minSdk|targetSdk|compileSdk|ndkVersion|abiFilters|signingConfig|applicationId" "$F" || true
+          echo "===== flutter/android/app/build.gradle.kts (if any) ====="
+          grep -nE "minSdk|targetSdk|compileSdk|ndkVersion|abiFilters|signingConfig|applicationId" ./flutter/android/app/build.gradle.kts 2>/dev/null || true
 
       - name: Build rustdesk
         shell: bash
@@ -415,10 +448,12 @@ jobs:
           cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
           pushd flutter
           flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-arm64 --split-per-abi
-          mv build/app/outputs/flutter-apk/app-arm64-v8a-${{ matrix.job.reltype }}.apk ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
+          # ✅ 统一用 ${{ env.DATE }}
+          mv build/app/outputs/flutter-apk/app-arm64-v8a-${{ matrix.job.reltype }}.apk \
+             ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}-${{ env.DATE }}.apk
           popd
           mkdir -p signed-apk; pushd signed-apk
-          mv ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk .
+          mv ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}-${{ env.DATE }}.apk .
 
       - name: Setup sign tool version variable
         shell: bash
@@ -429,7 +464,8 @@ jobs:
 
       - uses: r0adkll/sign-android-release@v1
         name: Sign app APK
-        if: env.ANDROID_SIGNING_KEY != null
+        # ✅ 空字符串判断
+        if: env.ANDROID_SIGNING_KEY != ''
         id: sign-rustdesk
         with:
           releaseDirectory: ./signed-apk
@@ -441,26 +477,27 @@ jobs:
           BUILD_TOOLS_VERSION: ${{ env.ANDROID_SIGN_TOOL_VERSION }}
 
       - name: Upload Artifacts
-        if: env.ANDROID_SIGNING_KEY != null && env.UPLOAD_ARTIFACT == 'true'
+        if: env.ANDROID_SIGNING_KEY != '' && env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@master
         with:
-          name: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.apk
-          path: ${{steps.sign-rustdesk.outputs.signedReleaseFile}}
+          name: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-${{ env.DATE }}.apk
+          path: ${{ steps.sign-rustdesk.outputs.signedReleaseFile }}
 
       - name: Publish signed apk package
-        if: env.ANDROID_SIGNING_KEY != null && env.UPLOAD_ARTIFACT == 'true'
+        if: env.ANDROID_SIGNING_KEY != '' && env.UPLOAD_ARTIFACT == 'true'
         uses: softprops/action-gh-release@v1
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
           files: |
-            ${{steps.sign-rustdesk.outputs.signedReleaseFile}}
+            ${{ steps.sign-rustdesk.outputs.signedReleaseFile }}
 
       - name: Publish unsigned apk package
-        if: env.ANDROID_SIGNING_KEY == null && env.UPLOAD_ARTIFACT == 'true'
+        # ✅ 空字符串判断，原 == null 永远不成立
+        if: env.ANDROID_SIGNING_KEY == '' && env.UPLOAD_ARTIFACT == 'true'
         uses: softprops/action-gh-release@v1
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
           files: |
-            signed-apk/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.apk
+            signed-apk/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-${{ env.DATE }}.apk
