@@ -207,8 +207,14 @@ jobs:
             ln -sfn "$VCPKG_ROOT/installed/arm-neon-android" "$VCPKG_ROOT/installed/arm-android"
           fi
 
-          # 确认 libvpx 的 vpx/vp8.h 在位（bindgen 缺它会直接编译失败）
-          for T in "${{ matrix.triplet }}" arm-android; do
+          # 确认 libvpx 的 vpx/vp8.h 在位（bindgen 缺它会直接编译失败）。
+          # 只校验本 job 自己的 triplet 及其别名：每个 job 有独立的 vcpkg 树，
+          # 另一个 triplet 的目录在这个 job 里本来就不存在。
+          case "${{ matrix.triplet }}" in
+            arm-neon-android) CHECKS="arm-neon-android arm-android" ;;
+            *)               CHECKS="${{ matrix.triplet }}" ;;
+          esac
+          for T in $CHECKS; do
             if [ -f "$VCPKG_ROOT/installed/${T}/include/vpx/vp8.h" ]; then
               echo "OK   ${T}: vpx/vp8.h present"
             else
@@ -261,10 +267,22 @@ jobs:
           rustup target add ${{ matrix.rust_target }}
           cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
           ./flutter/${{ matrix.ndk_script }}
+          # cargo ndk 会把 cdylib 放在 target/<triple>/<triple>/release/ 这类嵌套
+          # 目录下（crate-type 同时含 cdylib 和 staticlib 时），固定路径会找不到，
+          # 所以直接搜产物。
+          echo "===== searching for librustdesk.so ====="
+          find ./target -name 'librustdesk.so' -type f 2>/dev/null || true
+          SO=$(find ./target -name 'librustdesk.so' -type f 2>/dev/null | head -n 1)
+          if [ -z "$SO" ]; then
+            echo "ERROR: librustdesk.so not produced for ${{ matrix.rust_target }}"
+            ls -laR ./target/${{ matrix.rust_target }} 2>/dev/null | head -n 50 || true
+            exit 1
+          fi
+          echo "using $SO"
           mkdir -p ./flutter/android/app/src/main/jniLibs/${{ matrix.abi }}
-          cp ./target/${{ matrix.rust_target }}/release/liblustrustdesk.so \
-             ./flutter/android/app/src/main/jniLibs/${{ matrix.abi }}/librustdesk.so
+          cp "$SO" ./flutter/android/app/src/main/jniLibs/${{ matrix.abi }}/librustdesk.so
           ls -lh ./flutter/android/app/src/main/jniLibs/${{ matrix.abi }}/
+          file ./flutter/android/app/src/main/jniLibs/${{ matrix.abi }}/librustdesk.so
 
       - name: Upload native lib (${{ matrix.abi }})
         uses: actions/upload-artifact@master
