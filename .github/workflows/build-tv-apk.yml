@@ -3,10 +3,13 @@
 # 与上游 flutter-build.yml 的差异：
 #   1. 补齐 res/vcpkg-triplets（fork 缺失，导致 vcpkg 装出错误的 triplet 目录，
 #      scrap 的 bindgen 找不到 vpx/vp8.h，run 3 就是这样失败的）
-#   2. 以 armeabi-v7a 为主目标：该电视 ro.product.cpu.abilist = armeabi-v7a,armeabi，
-#      只有 32 位 ARM 用户态，arm64-v8a 的 APK 装不上
+#   2. 直接调用 vcpkg 安装每个 triplet，不复用 fork 的 build_android_deps.sh
+#      （该脚本在函数结尾无条件 mv arm-neon-android，且会吞掉首次安装的退出码，
+#      结果 arm64-android 目录根本没生成）
 #   3. 注入 leanback 电视特性，让应用出现在电视桌面并可用遥控器操作
-#   4. 只出 APK，不做 Windows 便携版和 Release 发布
+#   4. 以 armeabi-v7a 为主目标：该电视 ro.product.cpu.abilist = armeabi-v7a,armeabi，
+#      只有 32 位 ARM 用户态，arm64-v8a 的 APK 装不上
+#   5. 只出 APK，不做 Windows 便携版和 Release 发布
 
 name: Build RustDesk Android APK (TCL TV)
 
@@ -37,7 +40,7 @@ env:
   NDK_VERSION: "r27c"
   VCPKG_COMMIT_ID: "120deac3062162151622ca4860575a33844ba10b"
   VERSION: "1.4.2"
-  # push 触发时 inputs 为空，回退到 release
+# push 触发时 inputs 为空，回退到 release
   BUILD_TYPE: "${{ inputs.build-type || 'release' }}"
   UPLOAD_ARTIFACT: "${{ inputs.upload-artifact || 'true' }}"
 
@@ -124,12 +127,13 @@ jobs:
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
           doNotCache: false
 
-      # fork 缺 res/vcpkg-triplets（上游 PR #14850 引入）。没有它，vckg 会用自带的
+      # fork 缺 res/vcpkg-triplets（上游 PR #14850 引入）。没有它，vcpkg 会用自带的
       # android triplet，其默认 Android API 高于本仓库其余部分使用的 API 21，
       # 产物与 scrap/build.rs 期望的 <arch>-android 目录对不上，bindgen 找不到
       # vpx/vp8.h —— fork 的 run 3 就是这样失败的。补上上游的三份定义。
       - name: Add missing vcpkg overlay triplets
         run: |
+          set -e
           mkdir -p res/vcpkg-triplets
           cat > res/vcpkg-triplets/arm64-android.cmake <<'EOF'
           set(VCPKG_TARGET_ARCHITECTURE arm64)
@@ -161,6 +165,11 @@ jobs:
           # vcpkg.json 需要声明 overlay-triplets 才会用上面这三份
           python3 .github/scripts/patch_vcpkg_json.py
 
+      # 不复用 fork 的 flutter/build_android_deps.sh：它在函数结尾无条件把
+      # installed/arm-neon-android 移走成 arm-android，而且第一次（arm64）安装
+      # 失败时会被 `head ... || true` 吞掉退出码，结果 arm64-android 目录根本没生成
+      # （run 1 就是这样：installed 下只有 arm-android，vpx/vp8.h 校验失败）。
+      # 这里直接调 vcpkg，每个 triplet 装一次，并逐个校验产物。
       - name: Install vcpkg dependencies (armv7 + arm64)
         shell: bash
         env:
@@ -168,25 +177,38 @@ jobs:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
-          set -e
-          # build_android_deps.sh 把 armeabi-v7a 装进 arm-neon-android，
-          # 而 scrap/build.rs 是按 arm-android 找头文件的，需要补一个同名词。
-          for ABI in arm64-v8a armeabi-v7a; do
-            echo "===== Installing vcpkg deps for ABI=${ABI} ====="
-            ./flutter/build_android_deps.sh "${ABI}"
-          done
-          if [ -d "${VCPKG_ROOT}/installed/arm-neon-android" ] && [ ! -d "${VCPKG_ROOT}/installed/arm-android" ]; then
-            ln -sfn "${VCPKG_ROOT}/installed/arm-neon-android" "${VCPKG_ROOT}/installed/arm-android"
+          set -euo pipefail
+
+          install_triplet() {
+            local TRIPLET="$1"
+            echo "===== vcpkg install --triplet ${TRIPLET} ====="
+            "$VCPKG_ROOT/vcpkg" install \
+              --triplet "${TRIPLET}" \
+              --x-install-root="$VCPKG_ROOT/installed"
+            echo "===== installed ${TRIPLET} ====="
+            ls -1 "$VCPKG_ROOT/installed" || true
+          }
+
+          # arm64 先装。scrap/build.rs 对 aarch64 找 arm64-android。
+          install_triplet arm64-android
+          # cargo ndk 的 armv7 目标是 armv7-linux-androideabi，vcpkg 侧对应
+          # arm-neon-android；scrap/build.rs 却按 arm-android 找，所以装完补一个
+          # 指向 arm-neon-android 的 arm-android 名字。
+          install_triplet arm-neon-android
+          if [ -d "$VCPKG_ROOT/installed/arm-neon-android" ] && [ ! -e "$VCPKG_ROOT/installed/arm-android" ]; then
+            ln -sfn "$VCPKG_ROOT/installed/arm-neon-android" "$VCPKG_ROOT/installed/arm-android"
           fi
-          echo "===== installed triplets ====="
-          ls -1 "${VCPKG_ROOT}/installed"
+
+          echo "===== installed triplets (final) ====="
+          ls -1 "$VCPKG_ROOT/installed"
+
           # 确认 libvpx 的 vpx/vp8.h 在位（bindgen 缺它会直接编译失败）
           for T in arm64-android arm-android; do
-            if [ -f "${VCPKG_ROOT}/installed/${T}/include/vpx/vp8.h" ]; then
+            if [ -f "$VCPKG_ROOT/installed/${T}/include/vpx/vp8.h" ]; then
               echo "OK   ${T}: vpx/vp8.h present"
             else
               echo "MISS ${T}: vpx/vp8.h NOT FOUND"
-              find "${VCPKG_ROOT}/installed" -name 'vp8.h' 2>/dev/null | head -n 5 || true
+              find "$VCPKG_ROOT/installed" -name 'vp8.h' 2>/dev/null | head -n 5 || true
               exit 1
             fi
           done
