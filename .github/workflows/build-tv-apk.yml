@@ -24,6 +24,11 @@ on:
         description: 'Upload APK as workflow artifact'
         type: boolean
         default: true
+  # 只在本文件自身变动时自动触发，避免每次提交都重编。
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/build-tv-apk.yml'
 
 env:
   RUST_VERSION: "1.75"
@@ -32,8 +37,9 @@ env:
   NDK_VERSION: "r27c"
   VCPKG_COMMIT_ID: "120deac3062162151622ca4860575a33844ba10b"
   VERSION: "1.4.2"
-  BUILD_TYPE: "${{ inputs.build-type }}"
-  UPLOAD_ARTIFACT: "${{ inputs.upload-artifact }}"
+  # push 触发时 inputs 为空，回退到 release
+  BUILD_TYPE: "${{ inputs.build-type || 'release' }}"
+  UPLOAD_ARTIFACT: "${{ inputs.upload-artifact || 'true' }}"
 
 jobs:
   generate-bridge:
