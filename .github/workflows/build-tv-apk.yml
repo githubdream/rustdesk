@@ -55,6 +55,7 @@ jobs:
     name: build native lib ${{ matrix.abi }}
     needs: [generate-bridge]
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -291,6 +292,9 @@ jobs:
   build-apk:
     name: build tv apk
     needs: [generate-bridge, build-native-libs]
+    # arm64 只是可选产物（目标电视是 32 位 ARM）。即使 arm64 那条 job 失败或超时，
+    # 也要继续打包：缺失的 ABI 在下面的下载步骤里是 continue-on-error。
+    if: ${{ always() && needs.generate-bridge.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - name: Set build date
@@ -410,23 +414,45 @@ jobs:
           mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a
           mkdir -p ./flutter/android/app/src/main/jniLibs/armeabi-v7a
 
-          cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so \
-             ./flutter/android/app/src/main/jniLibs/arm64-v8a/
-          cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/arm-linux-androideabi/libc++_shared.so \
-             ./flutter/android/app/src/main/jniLibs/armeabi-v7a/
+          # libc++_shared.so 只在该 ABI 的 .so 存在时才需要
+          if [ -f ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so ]; then
+            cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so \
+               ./flutter/android/app/src/main/jniLibs/arm64-v8a/
+          fi
+          if [ -f ./flutter/android/app/src/main/jniLibs/armeabi-v7a/librustdesk.so ]; then
+            cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/arm-linux-androideabi/libc++_shared.so \
+               ./flutter/android/app/src/main/jniLibs/armeabi-v7a/
+          fi
+
+          # 只打包实际存在的 ABI；arm64 那条 job 失败时不阻塞 armv7 的 APK
+          TARGETS=""
+          if [ -f ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so ]; then
+            TARGETS="$TARGETS android-arm64"
+          fi
+          if [ -f ./flutter/android/app/src/main/jniLibs/armeabi-v7a/librustdesk.so ]; then
+            TARGETS="$TARGETS android-arm"
+          fi
+          if [ -z "$TARGETS" ]; then
+            echo "ERROR: no native lib found for any ABI"
+            exit 1
+          fi
+          echo "building for:$TARGETS"
 
           pushd flutter
-          # 32 位 armeabi-v7a 是这台电视唯一能用的 ABI，arm64 一起带上以备换机
           flutter build apk "--${{ env.BUILD_TYPE }}" \
-            --target-platform android-arm64,android-arm \
+            --target-platform ${TARGETS# } \
             --split-per-abi
           popd
 
           mkdir -p out-apk
-          cp ./flutter/build/app/outputs/flutter-apk/app-arm64-v8a-${{ env.BUILD_TYPE }}.apk \
-             ./out-apk/rustdesk-${{ env.VERSION }}-arm64-v8a-${{ env.DATE }}.apk
-          cp ./flutter/build/app/outputs/flutter-apk/app-armeabi-v7a-${{ env.BUILD_TYPE }}.apk \
-             ./out-apk/rustdesk-${{ env.VERSION }}-armeabi-v7a-${{ env.DATE }}.apk
+          if [ -f ./flutter/build/app/outputs/flutter-apk/app-arm64-v8a-${{ env.BUILD_TYPE }}.apk ]; then
+            cp ./flutter/build/app/outputs/flutter-apk/app-arm64-v8a-${{ env.BUILD_TYPE }}.apk \
+               ./out-apk/rustdesk-${{ env.VERSION }}-arm64-v8a-${{ env.DATE }}.apk
+          fi
+          if [ -f ./flutter/build/app/outputs/flutter-apk/app-armeabi-v7a-${{ env.BUILD_TYPE }}.apk ]; then
+            cp ./flutter/build/app/outputs/flutter-apk/app-armeabi-v7a-${{ env.BUILD_TYPE }}.apk \
+               ./out-apk/rustdesk-${{ env.VERSION }}-armeabi-v7a-${{ env.DATE }}.apk
+          fi
           ls -lh ./out-apk
 
       - name: Verify APK ABIs and leanback entry
