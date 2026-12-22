@@ -131,13 +131,19 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $flutterBin
           Write-Host "Added $flutterBin to PATH"
 
+      # ✅ 修复：先确保目标引擎目录存在，再用 Copy-Item 替代 mv
       - name: Replace engine with rustdesk custom flutter engine
+        shell: pwsh
         run: |
           flutter doctor -v
           flutter precache --windows
           Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
           Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
-          mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+
+          $dest = "C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Copy-Item -Path "windows-x64-release/*" -Destination $dest -Recurse -Force
+          Write-Host "Engine files copied to $dest"
 
       - name: Patch flutter
         shell: bash
@@ -384,22 +390,40 @@ jobs:
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
           doNotCache: false
 
+      # ✅ 修复：显式映射 ABI → vcpkg triplet，并确保 VCPKG_ROOT 正确传递
       - name: Install vcpkg dependencies
+        shell: bash
+        env:
+          VCPKG_ROOT: /opt/artifacts/vcpkg
         run: |
-          for ANDROID_TARGET in arm64-v8a armeabi-v7a; do
-            echo "===== Installing vcpkg deps for ${ANDROID_TARGET} ====="
-            if ! ./flutter/build_android_deps.sh "${ANDROID_TARGET}"; then
-              find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
-                echo "$_1:"
-                echo "======"
-                cat "$_1"
-                echo "======"
-                echo ""
-              done
-              exit 1
+          set -e
+          declare -A ABI_TO_TRIPLET=(
+            ["arm64-v8a"]="arm64-android"
+            ["armeabi-v7a"]="arm-android"
+          )
+
+          for ABI in arm64-v8a armeabi-v7a; do
+            TRIPLET="${ABI_TO_TRIPLET[$ABI]}"
+            echo "===== Installing vcpkg deps for ABI=${ABI} TRIPLET=${TRIPLET} ====="
+
+            if [ -x ./flutter/build_android_deps.sh ]; then
+              if ! ./flutter/build_android_deps.sh "${TRIPLET}"; then
+                echo "build_android_deps.sh ${TRIPLET} failed, retrying with ${ABI}"
+                ./flutter/build_android_deps.sh "${ABI}"
+              fi
+            else
+              "$VCPKG_ROOT/vcpkg" install \
+                --triplet "${TRIPLET}" \
+                --x-install-root="$VCPKG_ROOT/installed"
             fi
           done
+
+      - name: Check libvpx headers
+        continue-on-error: true
         shell: bash
+        run: |
+          echo "VCPKG_ROOT=$VCPKG_ROOT"
+          find "$VCPKG_ROOT/installed" -name "vp8.h" 2>/dev/null || echo "vp8.h NOT FOUND"
 
       - name: Restore bridge files
         uses: actions/download-artifact@master
@@ -422,6 +446,7 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+          VCPKG_ROOT: /opt/artifacts/vcpkg
         run: |
           rustup target add ${{ matrix.job.target }}
           cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
@@ -444,6 +469,7 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+          VCPKG_ROOT: /opt/artifacts/vcpkg
         run: |
           rustup target add armv7-linux-androideabi
           ./flutter/ndk_arm.sh
@@ -486,6 +512,7 @@ jobs:
           JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+          VCPKG_ROOT: /opt/artifacts/vcpkg
         run: |
           export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
           sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
