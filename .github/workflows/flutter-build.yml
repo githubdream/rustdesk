@@ -1,4 +1,4 @@
-name: Build RustDesk Flutter (Windows Portable + Android ARM64)
+name: Build RustDesk Flutter (Windows Portable + Android ARM64/ARMv7)
 
 on:
   workflow_call:
@@ -9,7 +9,6 @@ on:
       upload-tag:
         type: string
         default: "nightly"
-  # 可选：允许在 Actions 页面手动触发
   workflow_dispatch:
     inputs:
       upload-artifact:
@@ -78,7 +77,6 @@ jobs:
               vcpkg-triplet: x64-windows-static,
             }
     steps:
-      # ✅ Windows 上改用 pwsh 写 GITHUB_ENV，避免 Git Bash 的路径转义问题
       - name: Set build date
         shell: pwsh
         run: |
@@ -109,10 +107,29 @@ jobs:
           version: ${{ env.LLVM_VERSION }}
 
       - name: Install flutter
-        uses: subosito/flutter-action@v2.12.0
+        id: flutter
+        uses: subosito/flutter-action@v2
         with:
           channel: "stable"
           flutter-version: ${{ env.FLUTTER_VERSION }}
+
+      - name: Ensure Flutter in PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $flutterRoot = "${{ steps.flutter.outputs.flutter-root }}"
+          if (-not $flutterRoot) { $flutterRoot = $env:FLUTTER_ROOT }
+          if (-not $flutterRoot) {
+            Write-Error "FLUTTER_ROOT is not set and flutter-root output is empty"
+            exit 1
+          }
+          $flutterBin = Join-Path $flutterRoot "bin"
+          if (-not (Test-Path $flutterBin)) {
+            Write-Error "Flutter bin directory not found at $flutterBin"
+            exit 1
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $flutterBin
+          Write-Host "Added $flutterBin to PATH"
 
       - name: Replace engine with rustdesk custom flutter engine
         run: |
@@ -245,7 +262,6 @@ jobs:
           python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
           popd
           mkdir -p ./SignOutput
-          # ✅ 统一用 ${{ env.DATE }}，不再依赖 bash 变量展开
           mv ./target/release/rustdesk-portable-packer.exe \
              ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-${{ env.DATE }}.exe
 
@@ -264,7 +280,7 @@ jobs:
           files: |
             ./SignOutput/rustdesk-*.exe
 
-  # ============ Android ARM64 APK ============
+  # ============ Android ARM64 + ARMv7 APK ============
   build-rustdesk-android:
     needs: [generate-bridge]
     name: build rustdesk android apk ${{ matrix.job.target }}
@@ -281,7 +297,6 @@ jobs:
               suffix: "",
             }
     steps:
-      # ✅ Linux 上给 GITHUB_ENV 加引号，避免路径被意外展开
       - name: Set build date
         shell: bash
         run: echo "DATE=$(date +%Y%m%d)" >> "$GITHUB_ENV"
@@ -345,6 +360,7 @@ jobs:
           submodules: recursive
 
       - name: Install flutter
+        id: flutter
         uses: subosito/flutter-action@v2
         with:
           channel: "stable"
@@ -370,17 +386,19 @@ jobs:
 
       - name: Install vcpkg dependencies
         run: |
-          ANDROID_TARGET=arm64-v8a
-          if ! ./flutter/build_android_deps.sh "${ANDROID_TARGET}"; then
-            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
-              echo "$_1:"
-              echo "======"
-              cat "$_1"
-              echo "======"
-              echo ""
-            done
-            exit 1
-          fi
+          for ANDROID_TARGET in arm64-v8a armeabi-v7a; do
+            echo "===== Installing vcpkg deps for ${ANDROID_TARGET} ====="
+            if ! ./flutter/build_android_deps.sh "${ANDROID_TARGET}"; then
+              find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
+                echo "$_1:"
+                echo "======"
+                cat "$_1"
+                echo "======"
+                echo ""
+              done
+              exit 1
+            fi
+          done
         shell: bash
 
       - name: Restore bridge files
@@ -400,7 +418,7 @@ jobs:
           prefix-key: rustdesk-lib-cache-android
           key: ${{ matrix.job.target }}
 
-      - name: Build rustdesk lib
+      - name: Build rustdesk lib (arm64)
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
@@ -411,11 +429,38 @@ jobs:
           mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a
           cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
 
-      - name: Upload Rustdesk library to Artifacts
+      - name: Prepare ndk_arm.sh
+        run: |
+          if [ ! -f ./flutter/ndk_arm.sh ]; then
+            echo "ndk_arm.sh not found, generating from ndk_arm64.sh"
+            sed -e 's/arm64-v8a/armeabi-v7a/g' \
+                -e 's/aarch64-linux-android/armv7-linux-androideabi/g' \
+                -e 's/aarch64/armv7/g' \
+                ./flutter/ndk_arm64.sh > ./flutter/ndk_arm.sh
+            chmod +x ./flutter/ndk_arm.sh
+          fi
+
+      - name: Build rustdesk lib (armv7)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          rustup target add armv7-linux-androideabi
+          ./flutter/ndk_arm.sh
+          mkdir -p ./flutter/android/app/src/main/jniLibs/armeabi-v7a
+          cp ./target/armv7-linux-androideabi/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/armeabi-v7a/librustdesk.so
+
+      - name: Upload Rustdesk library to Artifacts (arm64)
         uses: actions/upload-artifact@master
         with:
           name: librustdesk.so.${{ matrix.job.target }}-${{ env.DATE }}
           path: ./target/${{ matrix.job.target }}/release/liblibrustdesk.so
+
+      - name: Upload Rustdesk library to Artifacts (armv7)
+        uses: actions/upload-artifact@master
+        with:
+          name: librustdesk.so.armv7-linux-androideabi-${{ env.DATE }}
+          path: ./target/armv7-linux-androideabi/release/liblibrustdesk.so
 
       - name: Replace app name
         if: env.APP_NAME != ''
@@ -425,7 +470,6 @@ jobs:
           sed -i "s/<string name=\"app_name\">.*<\/string>/<string name=\"app_name\">${{ env.APP_NAME }}<\/string>/g" ./flutter/android/app/src/main/res/values/strings.xml
           echo "App name set to: ${{ env.APP_NAME }}"
 
-      # 仅打印 SDK / ABI / 签名配置，方便核对是否适配 Android 9 (API 28) 的 MT9652 电视
       - name: Show Android SDK config (compat check)
         continue-on-error: true
         shell: bash
@@ -440,31 +484,49 @@ jobs:
         shell: bash
         env:
           JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
           export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
           sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
+
           mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a
-          cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/
-          cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
+          mkdir -p ./flutter/android/app/src/main/jniLibs/armeabi-v7a
+
+          cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so \
+             ./flutter/android/app/src/main/jniLibs/arm64-v8a/
+          cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/arm-linux-androideabi/libc++_shared.so \
+             ./flutter/android/app/src/main/jniLibs/armeabi-v7a/
+
+          cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so \
+             ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
+          cp ./target/armv7-linux-androideabi/release/liblibrustdesk.so \
+             ./flutter/android/app/src/main/jniLibs/armeabi-v7a/librustdesk.so
+
           pushd flutter
-          flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-arm64 --split-per-abi
-          # ✅ 统一用 ${{ env.DATE }}
+          flutter build apk "--${{ matrix.job.reltype }}" \
+            --target-platform android-arm64,android-arm \
+            --split-per-abi
+
           mv build/app/outputs/flutter-apk/app-arm64-v8a-${{ matrix.job.reltype }}.apk \
-             ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}-${{ env.DATE }}.apk
+             ../rustdesk-${{ env.VERSION }}-arm64-${{ env.DATE }}.apk
+          mv build/app/outputs/flutter-apk/app-armeabi-v7a-${{ matrix.job.reltype }}.apk \
+             ../rustdesk-${{ env.VERSION }}-armv7-${{ env.DATE }}.apk
           popd
+
           mkdir -p signed-apk; pushd signed-apk
-          mv ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}-${{ env.DATE }}.apk .
+          mv ../rustdesk-${{ env.VERSION }}-arm64-${{ env.DATE }}.apk .
+          mv ../rustdesk-${{ env.VERSION }}-armv7-${{ env.DATE }}.apk .
 
       - name: Setup sign tool version variable
         shell: bash
         run: |
           BUILD_TOOL_VERSION=$(ls /usr/local/lib/android/sdk/build-tools/ | tail -n 1)
-          echo "ANDROID_SIGN_TOOL_VERSION=$BUILD_TOOL_VERSION" >> $GITHUB_ENV
+          echo "ANDROID_SIGN_TOOL_VERSION=$BUILD_TOOL_VERSION" >> "$GITHUB_ENV"
           echo Last build tool version is: $BUILD_TOOL_VERSION
 
       - uses: r0adkll/sign-android-release@v1
         name: Sign app APK
-        # ✅ 空字符串判断
         if: env.ANDROID_SIGNING_KEY != ''
         id: sign-rustdesk
         with:
@@ -476,12 +538,19 @@ jobs:
         env:
           BUILD_TOOLS_VERSION: ${{ env.ANDROID_SIGN_TOOL_VERSION }}
 
-      - name: Upload Artifacts
+      - name: Upload Artifacts (signed)
         if: env.ANDROID_SIGNING_KEY != '' && env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@master
         with:
-          name: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-${{ env.DATE }}.apk
-          path: ${{ steps.sign-rustdesk.outputs.signedReleaseFile }}
+          name: rustdesk-${{ env.VERSION }}-android-${{ env.DATE }}
+          path: signed-apk/*-signed.apk
+
+      - name: Upload Artifacts (unsigned)
+        if: env.ANDROID_SIGNING_KEY == '' && env.UPLOAD_ARTIFACT == 'true'
+        uses: actions/upload-artifact@master
+        with:
+          name: rustdesk-${{ env.VERSION }}-android-unsigned-${{ env.DATE }}
+          path: signed-apk/*.apk
 
       - name: Publish signed apk package
         if: env.ANDROID_SIGNING_KEY != '' && env.UPLOAD_ARTIFACT == 'true'
@@ -490,14 +559,13 @@ jobs:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
           files: |
-            ${{ steps.sign-rustdesk.outputs.signedReleaseFile }}
+            signed-apk/*-signed.apk
 
       - name: Publish unsigned apk package
-        # ✅ 空字符串判断，原 == null 永远不成立
         if: env.ANDROID_SIGNING_KEY == '' && env.UPLOAD_ARTIFACT == 'true'
         uses: softprops/action-gh-release@v1
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
           files: |
-            signed-apk/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-${{ env.DATE }}.apk
+            signed-apk/*.apk
