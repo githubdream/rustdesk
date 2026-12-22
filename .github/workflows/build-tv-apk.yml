@@ -267,20 +267,16 @@ jobs:
           rustup target add ${{ matrix.rust_target }}
           cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
           ./flutter/${{ matrix.ndk_script }}
-          # cargo ndk 会把 cdylib 放在 target/<triple>/<triple>/release/ 这类嵌套
-          # 目录下（crate-type 同时含 cdylib 和 staticlib 时），固定路径会找不到，
-          # 所以直接搜产物。
-          echo "===== searching for librustdesk.so ====="
-          find ./target -name 'librustdesk.so' -type f 2>/dev/null || true
-          SO=$(find ./target -name 'librustdesk.so' -type f 2>/dev/null | head -n 1)
-          if [ -z "$SO" ]; then
-            echo "ERROR: librustdesk.so not produced for ${{ matrix.rust_target }}"
-            ls -laR ./target/${{ matrix.rust_target }} 2>/dev/null | head -n 50 || true
+          # 产物名是 liblibrustdesk.so：Cargo 的 lib name 是 librustdesk，cdylib
+          # 会自动加 lib 前缀。目标 jniLibs 里则要叫 librustdesk.so。
+          SRC=./target/${{ matrix.rust_target }}/release/liblibrustdesk.so
+          if [ ! -f "$SRC" ]; then
+            echo "ERROR: $SRC not found, listing candidate artifacts:"
+            find ./target -name 'lib*rustdesk*.so' 2>/dev/null | head -n 10 || true
             exit 1
           fi
-          echo "using $SO"
           mkdir -p ./flutter/android/app/src/main/jniLibs/${{ matrix.abi }}
-          cp "$SO" ./flutter/android/app/src/main/jniLibs/${{ matrix.abi }}/librustdesk.so
+          cp "$SRC" ./flutter/android/app/src/main/jniLibs/${{ matrix.abi }}/librustdesk.so
           ls -lh ./flutter/android/app/src/main/jniLibs/${{ matrix.abi }}/
           file ./flutter/android/app/src/main/jniLibs/${{ matrix.abi }}/librustdesk.so
 
