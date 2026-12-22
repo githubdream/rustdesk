@@ -3,14 +3,16 @@
 # 与上游 flutter-build.yml 的差异：
 #   1. 补齐 res/vcpkg-triplets（fork 缺失，导致 vcpkg 装出错误的 triplet 目录，
 #      scrap 的 bindgen 找不到 vpx/vp8.h，fork 的 run 3 就是这样失败的）
-#   2. 每个 ABI 用独立的 matrix job。vcpkg 是 manifest 模式，同一个工作目录里
-#      第二次 install 会因为依赖图已解析而跳过重装，arm64-android 目录就不会生成
-#      （run 2 就是这样：installed 下只有 arm-neon-android）。
-#      上游也是每个 target 一个独立 job，各自拿到全新的 runner 和 vcpkg 状态。
+#   2. 直接调用 vcpkg 安装每个 triplet，不复用 fork 的 build_android_deps.sh
+#      （该脚本在函数结尾无条件 mv 目录，且会吞掉首次安装的退出码）
 #   3. 注入 leanback 电视特性，让应用出现在电视桌面并可用遥控器操作
-#   4. 以 armeabi-v7a 为主目标：该电视 ro.product.cpu.abilist = armeabi-v7a,armeabi，
-#      只有 32 位 ARM 用户态，arm64-v8a 的 APK 装不上
+#   4. armeabi-v7a 是必需产物：该电视 ro.product.cpu.abilist = armeabi-v7a,armeabi，
+#      只有 32 位 ARM 用户态，arm64-v8a 的 APK 装不上。arm64 是可选产物，
+#      单独一个 job，不阻塞 APK 打包。
 #   5. 只出 APK，不做 Windows 便携版和 Release 发布
+#
+# 为什么 armeabi-v7a 和 arm64-v8a 必须分成两个 job：vcpkg 是 manifest 模式，
+# 同一工作目录里第二次 install 会因为依赖图已解析而跳过，第二个 triplet 装不上。
 
 name: Build RustDesk Android APK (TCL TV)
 
@@ -49,27 +51,14 @@ jobs:
   generate-bridge:
     uses: ./.github/workflows/bridge.yml
 
-  # 每个 ABI 一个独立 job：vcpkg 是 manifest 模式，同一目录里连续装两个 triplet
-  # 时第二次会被跳过，所以必须让每个 triplet 拥有全新的 runner 和 vcpkg 状态。
-  build-native-libs:
-    name: build native lib ${{ matrix.abi }}
+  # ------------------------------------------------------------------
+  # 必需：armeabi-v7a（32 位 ARM），这台 TCL 电视唯一能用的 ABI
+  # ------------------------------------------------------------------
+  build-native-lib-armv7:
+    name: build native lib armeabi-v7a
     needs: [generate-bridge]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - abi: arm64-v8a
-            target: aarch64-linux-android
-            triplet: arm64-android
-            ndk_script: ndk_arm64.sh
-            rust_target: aarch64-linux-android
-          - abi: armeabi-v7a
-            target: armv7-linux-androideabi
-            triplet: arm-neon-android
-            ndk_script: ndk_arm.sh
-            rust_target: armv7-linux-androideabi
     steps:
       - name: Set build date
         shell: bash
@@ -90,24 +79,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-               clang \
-               cmake \
-               curl \
-               gcc-multilib \
-               git \
-               g++ \
-               g++-multilib \
-               libc6-dev \
-               libclang-dev \
-               libunwind-dev \
-               llvm-dev \
-               nasm \
-               ninja-build \
-               openjdk-17-jdk-headless \
-               pkg-config \
-               python3 \
-               tree \
-               wget
+               clang cmake curl gcc-multilib git g++ g++-multilib libc6-dev \
+               libclang-dev libunwind-dev llvm-dev nasm ninja-build \
+               openjdk-17-jdk-headless pkg-config python3 tree wget
 
       - name: Checkout source code
         uses: actions/checkout@v4
@@ -194,28 +168,22 @@ jobs:
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
           set -euo pipefail
-          echo "===== vcpkg install --triplet ${{ matrix.triplet }} ====="
+          echo "===== vcpkg install --triplet arm-neon-android ====="
           "$VCPKG_ROOT/vcpkg" install \
-            --triplet "${{ matrix.triplet }}" \
+            --triplet arm-neon-android \
             --x-install-root="$VCPKG_ROOT/installed"
 
           echo "===== installed tree ====="
           ls -1 "$VCPKG_ROOT/installed"
 
-          # scrap/build.rs 对 aarch64 找 arm64-android，对 arm 找 arm-android。
-          # arm-neon-android 是本 job 装出来的目录名，补一个 arm-android 别名。
-          if [ "${{ matrix.triplet }}" = "arm-neon-android" ] && [ ! -e "$VCPKG_ROOT/installed/arm-android" ]; then
+          # scrap/build.rs 对 arm 找 arm-android，vcpkg 装出来的目录名是
+          # arm-neon-android，补一个同名的别名。
+          if [ -d "$VCPKG_ROOT/installed/arm-neon-android" ] && [ ! -e "$VCPKG_ROOT/installed/arm-android" ]; then
             ln -sfn "$VCPKG_ROOT/installed/arm-neon-android" "$VCPKG_ROOT/installed/arm-android"
           fi
 
-          # 确认 libvpx 的 vpx/vp8.h 在位（bindgen 缺它会直接编译失败）。
-          # 只校验本 job 自己的 triplet 及其别名：每个 job 有独立的 vcpkg 树，
-          # 另一个 triplet 的目录在这个 job 里本来就不存在。
-          case "${{ matrix.triplet }}" in
-            arm-neon-android) CHECKS="arm-neon-android arm-android" ;;
-            *)               CHECKS="${{ matrix.triplet }}" ;;
-          esac
-          for T in $CHECKS; do
+          # 确认 libvpx 的 vpx/vp8.h 在位（bindgen 缺它会直接编译失败）
+          for T in arm-neon-android arm-android; do
             if [ -f "$VCPKG_ROOT/installed/${T}/include/vpx/vp8.h" ]; then
               echo "OK   ${T}: vpx/vp8.h present"
             else
@@ -256,46 +224,49 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: rustdesk-lib-cache-tv-android
-          key: tv-android-${{ matrix.abi }}
+          key: tv-android-armeabi-v7a
 
-      - name: Build rustdesk lib (${{ matrix.abi }})
+      - name: Build rustdesk lib (armeabi-v7a)
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
           VCPKG_ROOT: /opt/artifacts/vcpkg
         run: |
           set -e
-          rustup target add ${{ matrix.rust_target }}
+          rustup target add armv7-linux-androideabi
           cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
-          ./flutter/${{ matrix.ndk_script }}
+          ./flutter/ndk_arm.sh
           # 产物名是 liblibrustdesk.so：Cargo 的 lib name 是 librustdesk，cdylib
           # 会自动加 lib 前缀。目标 jniLibs 里则要叫 librustdesk.so。
-          SRC=./target/${{ matrix.rust_target }}/release/liblibrustdesk.so
+          SRC=./target/armv7-linux-androideabi/release/liblibrustdesk.so
           if [ ! -f "$SRC" ]; then
             echo "ERROR: $SRC not found, listing candidate artifacts:"
             find ./target -name 'lib*rustdesk*.so' 2>/dev/null | head -n 10 || true
             exit 1
           fi
-          mkdir -p ./flutter/android/app/src/main/jniLibs/${{ matrix.abi }}
-          cp "$SRC" ./flutter/android/app/src/main/jniLibs/${{ matrix.abi }}/librustdesk.so
-          ls -lh ./flutter/android/app/src/main/jniLibs/${{ matrix.abi }}/
-          file ./flutter/android/app/src/main/jniLibs/${{ matrix.abi }}/librustdesk.so
+          mkdir -p ./flutter/android/app/src/main/jniLibs/armeabi-v7a
+          cp "$SRC" ./flutter/android/app/src/main/jniLibs/armeabi-v7a/librustdesk.so
+          ls -lh ./flutter/android/app/src/main/jniLibs/armeabi-v7a/
+          file ./flutter/android/app/src/main/jniLibs/armeabi-v7a/librustdesk.so
 
-      - name: Upload native lib (${{ matrix.abi }})
+      - name: Upload native lib (armeabi-v7a)
         uses: actions/upload-artifact@master
         with:
-          name: librustdesk-${{ matrix.abi }}
-          path: ./flutter/android/app/src/main/jniLibs/${{ matrix.abi }}/librustdesk.so
+          name: librustdesk-armeabi-v7a
+          path: ./flutter/android/app/src/main/jniLibs/armeabi-v7a/librustdesk.so
           if-no-files-found: error
 
-  # 汇总两个 ABI 的 .so，打包 APK
-  build-apk:
-    name: build tv apk
-    needs: [generate-bridge, build-native-libs]
-    # arm64 只是可选产物（目标电视是 32 位 ARM）。即使 arm64 那条 job 失败或超时，
-    # 也要继续打包：缺失的 ABI 在下面的下载步骤里是 continue-on-error。
-    if: ${{ always() && needs.generate-bridge.result == 'success' }}
+  # ------------------------------------------------------------------
+  # 可选：arm64-v8a。这台电视用不到，而且 arm64 的 runner 在本仓库上会卡在
+  # "Install dependencies"（run 5、run 7 都是），所以单独一个 job 且
+  # continue-on-error，不阻塞下面的 APK 打包。
+  # ------------------------------------------------------------------
+  build-native-lib-arm64:
+    name: build native lib arm64-v8a (optional)
+    needs: [generate-bridge]
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    continue-on-error: true
     steps:
       - name: Set build date
         shell: bash
@@ -316,12 +287,163 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-               curl \
-               git \
-               openjdk-17-jdk-headless \
-               python3 \
-               unzip \
-               wget
+               clang cmake curl gcc-multilib git g++ g++-multilib libc6-dev \
+               libclang-dev libunwind-dev llvm-dev nasm ninja-build \
+               openjdk-17-jdk-headless pkg-config python3 tree wget
+
+      - name: Checkout source code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install flutter
+        id: flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.ANDROID_FLUTTER_VERSION }}
+
+      - name: Patch flutter
+        run: |
+          cd $(dirname $(dirname $(which flutter)))
+          if [[ "3.24.5" == ${{ env.ANDROID_FLUTTER_VERSION }} ]]; then
+            git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff || true
+          fi
+
+      - name: Get Flutter packages
+        working-directory: flutter
+        run: flutter pub get
+
+      - uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: true
+
+      - name: Setup vcpkg with Github Actions binary cache
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: /opt/artifacts/vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+
+      - name: Add missing vcpkg overlay triplets
+        run: |
+          set -e
+          mkdir -p res/vcpkg-triplets
+          cat > res/vcpkg-triplets/arm64-android.cmake <<'EOF'
+          set(VCPKG_TARGET_ARCHITECTURE arm64)
+          set(VCPKG_CRT_LINKAGE dynamic)
+          set(VCPKG_LIBRARY_LINKAGE static)
+          set(VCPKG_CMAKE_SYSTEM_NAME Android)
+          set(VCPKG_CMAKE_SYSTEM_VERSION 21)
+          set(VCPKG_MAKE_BUILD_TRIPLET "--host=aarch64-linux-android")
+          set(VCPKG_CMAKE_CONFIGURE_OPTIONS -DANDROID_ABI=arm64-v8a)
+          EOF
+          python3 .github/scripts/patch_vcpkg_json.py
+
+      - name: Install vcpkg dependencies
+        shell: bash
+        env:
+          VCPKG_ROOT: /opt/artifacts/vcpkg
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          "$VCPKG_ROOT/vcpkg" install \
+            --triplet arm64-android \
+            --x-install-root="$VCPKG_ROOT/installed"
+          ls -1 "$VCPKG_ROOT/installed"
+          if [ ! -f "$VCPKG_ROOT/installed/arm64-android/include/vpx/vp8.h" ]; then
+            echo "MISS arm64-android: vpx/vp8.h NOT FOUND"
+            exit 1
+          fi
+          echo "OK arm64-android: vpx/vp8.h present"
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@master
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Add Android getifaddrs shim
+        shell: bash
+        run: |
+          set -e
+          mkdir -p src/platform
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -o src/platform/android_ifaddrs.c \
+            https://raw.githubusercontent.com/rustdesk/rustdesk/master/src/platform/android_ifaddrs.c
+          test -s src/platform/android_ifaddrs.c
+          python3 .github/scripts/patch_build_rs.py
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: "rustfmt"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: rustdesk-lib-cache-tv-android
+          key: tv-android-arm64-v8a
+
+      - name: Build rustdesk lib (arm64-v8a)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+          VCPKG_ROOT: /opt/artifacts/vcpkg
+        run: |
+          set -e
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
+          ./flutter/ndk_arm64.sh
+          SRC=./target/aarch64-linux-android/release/liblibrustdesk.so
+          if [ ! -f "$SRC" ]; then
+            echo "ERROR: $SRC not found"
+            find ./target -name 'lib*rustdesk*.so' 2>/dev/null | head -n 10 || true
+            exit 1
+          fi
+          mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a
+          cp "$SRC" ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
+          file ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
+
+      - name: Upload native lib (arm64-v8a)
+        uses: actions/upload-artifact@master
+        with:
+          name: librustdesk-arm64-v8a
+          path: ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
+  # 打包 APK：只依赖 armeabi-v7a（必需产物），arm64 产物有就一起打进去
+  # ------------------------------------------------------------------
+  build-apk:
+    name: build tv apk
+    needs: [generate-bridge, build-native-lib-armv7]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Set build date
+        shell: bash
+        run: echo "DATE=$(date +%Y%m%d)" >> "$GITHUB_ENV"
+
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: false
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+               curl git openjdk-17-jdk-headless python3 unzip wget
 
       - name: Checkout source code
         uses: actions/checkout@v4
@@ -358,18 +480,17 @@ jobs:
           name: bridge-artifact
           path: ./
 
-      - name: Download native libs
-        uses: actions/download-artifact@master
-        with:
-          name: librustdesk-arm64-v8a
-          path: ./flutter/android/app/src/main/jniLibs/arm64-v8a
-        continue-on-error: true
-
-      - name: Download native libs (armv7)
+      - name: Download native lib (armeabi-v7a)
         uses: actions/download-artifact@master
         with:
           name: librustdesk-armeabi-v7a
           path: ./flutter/android/app/src/main/jniLibs/armeabi-v7a
+
+      - name: Download native lib (arm64-v8a, optional)
+        uses: actions/download-artifact@master
+        with:
+          name: librustdesk-arm64-v8a
+          path: ./flutter/android/app/src/main/jniLibs/arm64-v8a
         continue-on-error: true
 
       - name: Check native libs
@@ -377,7 +498,7 @@ jobs:
         run: |
           set -e
           ls -lhR ./flutter/android/app/src/main/jniLibs/ || true
-          for ABI in arm64-v8a armeabi-v7a; do
+          for ABI in armeabi-v7a arm64-v8a; do
             F=./flutter/android/app/src/main/jniLibs/$ABI/librustdesk.so
             if [ -f "$F" ]; then
               echo "OK   $ABI librustdesk.so present"
@@ -385,6 +506,10 @@ jobs:
               echo "MISS $ABI librustdesk.so"
             fi
           done
+          if [ ! -f ./flutter/android/app/src/main/jniLibs/armeabi-v7a/librustdesk.so ]; then
+            echo "ERROR: armeabi-v7a native lib missing (required by the target TV)"
+            exit 1
+          fi
 
       - name: Adapt manifest for Android TV
         shell: bash
@@ -411,28 +536,28 @@ jobs:
           sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
           sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
 
-          mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a
           mkdir -p ./flutter/android/app/src/main/jniLibs/armeabi-v7a
+          mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a
 
           # libc++_shared.so 只在该 ABI 的 .so 存在时才需要
-          if [ -f ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so ]; then
-            cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so \
-               ./flutter/android/app/src/main/jniLibs/arm64-v8a/
-          fi
           if [ -f ./flutter/android/app/src/main/jniLibs/armeabi-v7a/librustdesk.so ]; then
             cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/arm-linux-androideabi/libc++_shared.so \
                ./flutter/android/app/src/main/jniLibs/armeabi-v7a/
           fi
+          if [ -f ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so ]; then
+            cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so \
+               ./flutter/android/app/src/main/jniLibs/arm64-v8a/
+          fi
 
-          # 只打包实际存在的 ABI；arm64 那条 job 失败时不阻塞 armv7 的 APK。
+          # 只打包实际存在的 ABI。
           # --target-platform 只接受一个逗号分隔的参数值，空格分隔会被 flutter
           # 当成目标文件路径（"Target file \"android-arm\" not found."）。
           TARGETS=""
-          if [ -f ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so ]; then
-            TARGETS="${TARGETS}android-arm64,"
-          fi
           if [ -f ./flutter/android/app/src/main/jniLibs/armeabi-v7a/librustdesk.so ]; then
             TARGETS="${TARGETS}android-arm,"
+          fi
+          if [ -f ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so ]; then
+            TARGETS="${TARGETS}android-arm64,"
           fi
           TARGETS="${TARGETS%,}"
           if [ -z "$TARGETS" ]; then
@@ -448,13 +573,13 @@ jobs:
           popd
 
           mkdir -p out-apk
-          if [ -f ./flutter/build/app/outputs/flutter-apk/app-arm64-v8a-${{ env.BUILD_TYPE }}.apk ]; then
-            cp ./flutter/build/app/outputs/flutter-apk/app-arm64-v8a-${{ env.BUILD_TYPE }}.apk \
-               ./out-apk/rustdesk-${{ env.VERSION }}-arm64-v8a-${{ env.DATE }}.apk
-          fi
           if [ -f ./flutter/build/app/outputs/flutter-apk/app-armeabi-v7a-${{ env.BUILD_TYPE }}.apk ]; then
             cp ./flutter/build/app/outputs/flutter-apk/app-armeabi-v7a-${{ env.BUILD_TYPE }}.apk \
                ./out-apk/rustdesk-${{ env.VERSION }}-armeabi-v7a-${{ env.DATE }}.apk
+          fi
+          if [ -f ./flutter/build/app/outputs/flutter-apk/app-arm64-v8a-${{ env.BUILD_TYPE }}.apk ]; then
+            cp ./flutter/build/app/outputs/flutter-apk/app-arm64-v8a-${{ env.BUILD_TYPE }}.apk \
+               ./out-apk/rustdesk-${{ env.VERSION }}-arm64-v8a-${{ env.DATE }}.apk
           fi
           ls -lh ./out-apk
 
