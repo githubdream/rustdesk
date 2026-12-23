@@ -55,10 +55,24 @@ jobs:
   # 必需：armeabi-v7a（32 位 ARM），这台 TCL 电视唯一能用的 ABI
   # ------------------------------------------------------------------
   build-native-lib-armv7:
-    name: build native lib armeabi-v7a
+    name: build native lib armeabi-v7a (${{ matrix.variant }})
     needs: [generate-bridge]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    # 两个变体：
+    #   hwcodec —— 与上游一致，开启硬解，librustdesk.so 会硬依赖系统库
+    #              libmediandk.so（MediaCodec NDK）；
+    #   nohw   —— 不开启 hwcodec，librustdesk.so 不再依赖 libmediandk.so。
+    # 部分国产电视 ROM 精简掉了这个系统库，动态链接器会拒绝加载
+    # librustdesk.so，表现为"点开图标就闪退"。两个版本都出，逐一排除。
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: hwcodec
+            features: flutter,hwcodec
+          - variant: nohw
+            features: flutter
     steps:
       - name: Set build date
         shell: bash
@@ -224,9 +238,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: rustdesk-lib-cache-tv-android
-          key: tv-android-armeabi-v7a
+          key: tv-android-armeabi-v7a-${{ matrix.variant }}
 
-      - name: Build rustdesk lib (armeabi-v7a)
+      - name: Build rustdesk lib (armeabi-v7a ${{ matrix.variant }})
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
@@ -235,7 +249,10 @@ jobs:
           set -e
           rustup target add armv7-linux-androideabi
           cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
-          ./flutter/ndk_arm.sh
+          # 等价于 ./flutter/ndk_arm.sh，只是 features 由矩阵决定（那个脚本写死
+          # 了 flutter,hwcodec）。nohw 变体不带 hwcodec，librustdesk.so 因此
+          # 不再硬依赖 libmediandk.so。
+          cargo ndk --platform 21 --target armv7-linux-androideabi build --release --features "${{ matrix.features }}"
           # 产物名是 liblibrustdesk.so：Cargo 的 lib name 是 librustdesk，cdylib
           # 会自动加 lib 前缀。目标 jniLibs 里则要叫 librustdesk.so。
           SRC=./target/armv7-linux-androideabi/release/liblibrustdesk.so
@@ -249,10 +266,10 @@ jobs:
           ls -lh ./flutter/android/app/src/main/jniLibs/armeabi-v7a/
           file ./flutter/android/app/src/main/jniLibs/armeabi-v7a/librustdesk.so
 
-      - name: Upload native lib (armeabi-v7a)
+      - name: Upload native lib (armeabi-v7a ${{ matrix.variant }})
         uses: actions/upload-artifact@master
         with:
-          name: librustdesk-armeabi-v7a
+          name: librustdesk-armeabi-v7a-${{ matrix.variant }}
           path: ./flutter/android/app/src/main/jniLibs/armeabi-v7a/librustdesk.so
           if-no-files-found: error
 
@@ -480,11 +497,18 @@ jobs:
           name: bridge-artifact
           path: ./
 
-      - name: Download native lib (armeabi-v7a)
+      - name: Download native lib (armeabi-v7a, hwcodec)
         uses: actions/download-artifact@master
         with:
-          name: librustdesk-armeabi-v7a
+          name: librustdesk-armeabi-v7a-hwcodec
           path: ./flutter/android/app/src/main/jniLibs/armeabi-v7a
+
+      - name: Download native lib (armeabi-v7a, no hwcodec)
+        uses: actions/download-artifact@master
+        with:
+          name: librustdesk-armeabi-v7a-nohw
+          path: ./nohw-lib
+        continue-on-error: true
 
       - name: Download native lib (arm64-v8a, optional)
         uses: actions/download-artifact@master
@@ -580,6 +604,43 @@ jobs:
           if [ -f ./flutter/build/app/outputs/flutter-apk/app-arm64-v8a-${{ env.BUILD_TYPE }}.apk ]; then
             cp ./flutter/build/app/outputs/flutter-apk/app-arm64-v8a-${{ env.BUILD_TYPE }}.apk \
                ./out-apk/rustdesk-${{ env.VERSION }}-arm64-v8a-${{ env.DATE }}.apk
+          fi
+          ls -lh ./out-apk
+
+      # 再打一个不带 hwcodec 的包：把 jniLibs 里的原生库换成 nohw 版本重打一次。
+      # 用途是排除"设备 ROM 缺少 libmediandk.so，动态链接器拒绝加载
+      # librustdesk.so"这一类闪退原因（两个包的唯一差别就是这个原生库）。
+      - name: Build rustdesk APK (no hwcodec)
+        shell: bash
+        env:
+          JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -e
+          export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
+          if [ ! -f ./nohw-lib/librustdesk.so ]; then
+            echo "no-hwcodec native lib not available, skip this APK"
+            exit 0
+          fi
+          cp ./nohw-lib/librustdesk.so ./flutter/android/app/src/main/jniLibs/armeabi-v7a/librustdesk.so
+          # 强制 gradle 重新合并/打包原生库
+          rm -rf ./flutter/build/app/intermediates/merged_native_libs \
+                 ./flutter/build/app/intermediates/stripped_native_libs \
+                 ./flutter/build/app/outputs/flutter-apk || true
+          pushd flutter
+          flutter build apk "--${{ env.BUILD_TYPE }}" \
+            --target-platform android-arm \
+            --split-per-abi
+          popd
+          mkdir -p out-apk
+          if [ -f ./flutter/build/app/outputs/flutter-apk/app-armeabi-v7a-${{ env.BUILD_TYPE }}.apk ]; then
+            cp ./flutter/build/app/outputs/flutter-apk/app-armeabi-v7a-${{ env.BUILD_TYPE }}.apk \
+               ./out-apk/rustdesk-${{ env.VERSION }}-armeabi-v7a-nohw-${{ env.DATE }}.apk
+            echo "built no-hwcodec APK"
+          else
+            echo "ERROR: no-hwcodec APK was not produced"
+            exit 1
           fi
           ls -lh ./out-apk
 
