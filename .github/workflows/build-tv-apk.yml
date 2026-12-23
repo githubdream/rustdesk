@@ -660,6 +660,38 @@ jobs:
             unzip -l "$APK" | grep -E "lib/(arm64-v8a|armeabi-v7a)/" | head -n 6 || true
           done
 
+      # 打印 NDK 那份 libc++ 与最终 APK 里那份 libc++/librustdesk.so 的 NDK 标记，
+      # 用来确认"引擎自带的 libc++"有没有顶掉我们从 NDK 拷进去的那份。
+      # 两者 NDK 版本不一致时，设备上的动态链接器会直接拒绝加载 librustdesk.so，
+      # 表现为点开图标就闪退。
+      - name: Check libc++ / native lib NDK tags
+        shell: bash
+        run: |
+          set -e
+          tag() { grep -a -o -m 2 'NDK r[0-9a-zA-Z.-]*' "$1" | head -n 2 || echo "(no NDK tag)"; }
+          NDK_CXX="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/arm-linux-androideabi/libc++_shared.so"
+          echo "=== NDK sysroot libc++ (copied into jniLibs) ==="
+          if [ -f "$NDK_CXX" ]; then
+            sha256sum "$NDK_CXX" || true
+            tag "$NDK_CXX" || true
+          else
+            echo "missing: $NDK_CXX"
+          fi
+          for APK in ./out-apk/*.apk; do
+            echo "=== $APK ==="
+            unzip -p "$APK" lib/armeabi-v7a/libc++_shared.so > /tmp/cxx.so 2>/dev/null || true
+            unzip -p "$APK" lib/armeabi-v7a/librustdesk.so > /tmp/rd.so 2>/dev/null || true
+            if [ -s /tmp/cxx.so ]; then
+              echo -n "packaged libc++: "; sha256sum /tmp/cxx.so | cut -d' ' -f1
+              echo -n "packaged libc++ NDK: "; tag /tmp/cxx.so
+            fi
+            if [ -s /tmp/rd.so ]; then
+              echo -n "packaged librustdesk.so NDK: "; tag /tmp/rd.so
+              echo -n "librustdesk.so NEEDED: "; readelf -d /tmp/rd.so 2>/dev/null | grep NEEDED | tr '\n' ' ' || true
+              echo
+            fi
+          done
+
       - name: Upload APK artifacts
         if: env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@master
